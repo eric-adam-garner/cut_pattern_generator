@@ -15,6 +15,10 @@ FEET_TO_MM = 304.8
 DEFAULT_SHEET_SIZE = (4 * FEET_TO_MM, 8 * FEET_TO_MM)
 DEFAULT_KERF = 3.0
 
+SUPPORTED_FORMATS = ("dxf", "pdf", "svg")
+DEFAULT_FORMAT = "dxf"
+_PART_FILL_RGB = (0.81, 0.91, 1.0)
+
 
 def read_excel_sheet(
     filepath: str | Path,
@@ -513,9 +517,201 @@ def render_nested_sheets(
     return image
 
 
-def build_image_from_dataframe(
+def _label_font_size(width: float, height: float) -> float:
+    """Choose a label font size that fits within the smaller part dimension."""
+    return min(max(8.0, min(width, height) * 0.3), 40.0)
+
+
+def render_nested_sheets_dxf(
+    sheets: list[list[Placement]],
+    filepath: str | Path,
+    *,
+    sheet_size: tuple[float, float] = DEFAULT_SHEET_SIZE,
+    gap: float = 100.0,
+    label: bool = True,
+) -> Path:
+    """Render nested sheets to a DXF file (parts as closed polylines).
+
+    Sheets are stacked along the Y axis in a single modelspace, each on its own
+    outline. Parts and labels are placed on dedicated layers. DXF uses a
+    bottom-left origin with Y pointing up, matching :class:`Placement`.
+
+    Args:
+        sheets: The per-sheet placements from :func:`nest_rectangles`.
+        filepath: Destination ``.dxf`` path.
+        sheet_size: The ``(width, height)`` of a single sheet.
+        gap: Vertical space between stacked sheets.
+        label: Whether to write each part's name at its centre.
+
+    Returns:
+        The :class:`~pathlib.Path` written.
+    """
+    import ezdxf
+    from ezdxf.enums import TextEntityAlignment
+
+    sheet_width, sheet_height = sheet_size
+    doc = ezdxf.new()
+    doc.units = ezdxf.units.MM
+    doc.layers.add("SHEET", color=5)
+    doc.layers.add("PARTS", color=3)
+    doc.layers.add("LABELS", color=7)
+    msp = doc.modelspace()
+
+    def _rect(x: float, y: float, w: float, h: float, layer: str) -> None:
+        msp.add_lwpolyline(
+            [(x, y), (x + w, y), (x + w, y + h), (x, y + h)],
+            close=True,
+            dxfattribs={"layer": layer},
+        )
+
+    for sheet_index, placements in enumerate(sheets):
+        origin_y = sheet_index * (sheet_height + gap)
+        _rect(0.0, origin_y, sheet_width, sheet_height, "SHEET")
+
+        if label:
+            title = msp.add_text(
+                f"Sheet {sheet_index + 1} ({len(placements)} parts)",
+                height=max(20.0, sheet_height * 0.01),
+                dxfattribs={"layer": "LABELS"},
+            )
+            title.set_placement((0.0, origin_y + sheet_height + 12.0))
+
+        for part in placements:
+            px = part.x
+            py = origin_y + part.y
+            _rect(px, py, part.width, part.height, "PARTS")
+
+            if label:
+                text = msp.add_text(
+                    part.name,
+                    height=_label_font_size(part.width, part.height),
+                    dxfattribs={"layer": "LABELS"},
+                )
+                text.set_placement(
+                    (px + part.width / 2, py + part.height / 2),
+                    align=TextEntityAlignment.MIDDLE_CENTER,
+                )
+
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc.saveas(str(path))
+    return path
+
+
+def render_nested_sheets_pdf(
+    sheets: list[list[Placement]],
+    filepath: str | Path,
+    *,
+    sheet_size: tuple[float, float] = DEFAULT_SHEET_SIZE,
+    label: bool = True,
+) -> Path:
+    """Render nested sheets to a PDF, one true-scale page per sheet.
+
+    Each page is sized to the sheet (interpreting part units as millimetres).
+    ReportLab uses a bottom-left origin with Y pointing up, matching
+    :class:`Placement`.
+
+    Args:
+        sheets: The per-sheet placements from :func:`nest_rectangles`.
+        filepath: Destination ``.pdf`` path.
+        sheet_size: The ``(width, height)`` of a single sheet in millimetres.
+        label: Whether to write each part's name at its centre.
+
+    Returns:
+        The :class:`~pathlib.Path` written.
+    """
+    from reportlab.lib.units import mm
+    from reportlab.pdfgen import canvas
+
+    sheet_width, sheet_height = sheet_size
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    pdf = canvas.Canvas(str(path), pagesize=(sheet_width * mm, sheet_height * mm))
+
+    for sheet_index, placements in enumerate(sheets or [[]]):
+        pdf.setLineWidth(1)
+        pdf.setStrokeColorRGB(0, 0, 0)
+        pdf.rect(0, 0, sheet_width * mm, sheet_height * mm, fill=0, stroke=1)
+
+        pdf.setFillColorRGB(0, 0, 0)
+        pdf.setFont("Helvetica", 10)
+        pdf.drawString(
+            3 * mm,
+            (sheet_height - 8) * mm,
+            f"Sheet {sheet_index + 1} ({len(placements)} parts)",
+        )
+
+        for part in placements:
+            pdf.setFillColorRGB(*_PART_FILL_RGB)
+            pdf.rect(
+                part.x * mm,
+                part.y * mm,
+                part.width * mm,
+                part.height * mm,
+                fill=1,
+                stroke=1,
+            )
+            if label:
+                font_size = _label_font_size(part.width, part.height)
+                pdf.setFillColorRGB(0, 0, 0)
+                pdf.setFont("Helvetica", font_size * mm)
+                pdf.drawCentredString(
+                    (part.x + part.width / 2) * mm,
+                    (part.y + part.height / 2) * mm - font_size * mm * 0.35,
+                    part.name,
+                )
+
+        pdf.showPage()
+
+    pdf.save()
+    return path
+
+
+def export_sheets(
+    sheets: list[list[Placement]],
+    filepath: str | Path,
+    output_format: str,
+    *,
+    sheet_size: tuple[float, float] = DEFAULT_SHEET_SIZE,
+    label: bool = True,
+) -> Path:
+    """Write nested sheets to ``filepath`` in the requested format.
+
+    Args:
+        sheets: The per-sheet placements from :func:`nest_rectangles`.
+        filepath: Destination path (extension should match ``output_format``).
+        output_format: One of :data:`SUPPORTED_FORMATS` (``dxf``/``pdf``/``svg``).
+        sheet_size: The ``(width, height)`` of a single sheet.
+        label: Whether to draw each part's name.
+
+    Returns:
+        The :class:`~pathlib.Path` written.
+
+    Raises:
+        ValueError: If ``output_format`` is not supported.
+    """
+    fmt = output_format.lower()
+    if fmt == "svg":
+        image = render_nested_sheets(
+            sheets, str(filepath), sheet_size=sheet_size, label=label
+        )
+        return save_image(image, filepath)
+    if fmt == "dxf":
+        return render_nested_sheets_dxf(
+            sheets, filepath, sheet_size=sheet_size, label=label
+        )
+    if fmt == "pdf":
+        return render_nested_sheets_pdf(
+            sheets, filepath, sheet_size=sheet_size, label=label
+        )
+    raise ValueError(
+        f"unsupported format {output_format!r}; choose from {', '.join(SUPPORTED_FORMATS)}"
+    )
+
+
+def build_sheets_from_dataframe(
     frame: pd.DataFrame,
-    filename: str,
     *,
     width_column: str = "Length",
     height_column: str = "Width",
@@ -524,15 +720,14 @@ def build_image_from_dataframe(
     sheet_size: tuple[float, float] = DEFAULT_SHEET_SIZE,
     kerf: float = DEFAULT_KERF,
     rotation: bool = True,
-) -> tuple[svgwrite.Drawing, list[str]]:
-    """Build a nested-sheet SVG from the rows of a DataFrame.
+) -> tuple[list[list[Placement]], list[str]]:
+    """Nest the rows of a DataFrame into sheets.
 
-    Extracts sizes (and optional names), repeats each row by its quantity, nests
-    the parts into ``sheet_size`` sheets, and renders them.
+    Extracts sizes (and optional names), repeats each row by its quantity, and
+    nests the parts into ``sheet_size`` sheets.
 
     Args:
         frame: The source DataFrame.
-        filename: Target filename for the returned drawing.
         width_column: Name of the width column.
         height_column: Name of the height column.
         name_column: Name column, or ``None`` to skip names.
@@ -542,7 +737,7 @@ def build_image_from_dataframe(
         rotation: Whether parts may be rotated 90 degrees to fit.
 
     Returns:
-        A tuple ``(image, unplaced)`` of the drawing and any unplaced part names.
+        A tuple ``(sheets, unplaced)`` from :func:`nest_rectangles`.
     """
     sizes = sizes_from_dataframe(
         frame, width_column=width_column, height_column=height_column
@@ -561,15 +756,13 @@ def build_image_from_dataframe(
         if names is not None:
             names = [name for name, qty in zip(names, quantities) for _ in range(qty)]
 
-    sheets, unplaced = nest_rectangles(
+    return nest_rectangles(
         sizes,
         names,
         sheet_size=sheet_size,
         kerf=kerf,
         rotation=rotation,
     )
-    image = render_nested_sheets(sheets, filename, sheet_size=sheet_size)
-    return image, unplaced
 
 
 def _slugify(value: str) -> str:
@@ -591,19 +784,20 @@ def run_pipeline(
     sheet_size: tuple[float, float] = DEFAULT_SHEET_SIZE,
     kerf: float = DEFAULT_KERF,
     rotation: bool = True,
+    output_format: str = DEFAULT_FORMAT,
 ) -> dict[str, Path]:
-    """Run the full pipeline, nesting parts into sheets, one SVG per material.
+    """Run the full pipeline, nesting parts into sheets, one file per material.
 
     Steps:
         1. Read ``sheet_name`` from the Excel file at ``input_path``.
         2. Split the rows by their ``material_column`` value.
         3. For each material, expand rows by quantity, nest the parts into
            ``sheet_size`` sheets (with ``kerf`` spacing and optional rotation),
-           and save the rendered SVG to ``output_dir``.
+           and export the result to ``output_dir`` in ``output_format``.
 
     Args:
         input_path: Path to the source Excel file.
-        output_dir: Directory to write the per-material ``.svg`` files into.
+        output_dir: Directory to write the per-material files into.
         sheet_name: Sheet to read (name or zero-based index).
         material_column: Name of the column to group rows by.
         width_column: Name of the width column in the sheet.
@@ -617,13 +811,22 @@ def run_pipeline(
             as the part dimensions.
         kerf: Spacing added between nested parts.
         rotation: Whether parts may be rotated 90 degrees to fit.
+        output_format: Output format, one of :data:`SUPPORTED_FORMATS`.
 
     Returns:
         A mapping of material value to the :class:`~pathlib.Path` written.
 
     Raises:
         KeyError: If ``material_column`` is missing from the sheet.
+        ValueError: If ``output_format`` is not supported.
     """
+    fmt = output_format.lower()
+    if fmt not in SUPPORTED_FORMATS:
+        raise ValueError(
+            f"unsupported format {output_format!r}; "
+            f"choose from {', '.join(SUPPORTED_FORMATS)}"
+        )
+
     frame = read_excel_sheet(input_path, sheet_name=sheet_name)
     if material_column not in frame.columns:
         raise KeyError(f"DataFrame is missing required column: {material_column}")
@@ -633,10 +836,9 @@ def run_pipeline(
 
     for material, group in frame.groupby(material_column, sort=False):
         material_label = str(material)
-        filepath = output_root / f"{_slugify(material_label)}.svg"
-        image, unplaced = build_image_from_dataframe(
+        filepath = output_root / f"{_slugify(material_label)}.{fmt}"
+        sheets, unplaced = build_sheets_from_dataframe(
             group,
-            filename=str(filepath),
             width_column=width_column,
             height_column=height_column,
             name_column=name_column,
@@ -645,7 +847,9 @@ def run_pipeline(
             kerf=kerf,
             rotation=rotation,
         )
-        outputs[material_label] = save_image(image, filepath)
+        outputs[material_label] = export_sheets(
+            sheets, filepath, fmt, sheet_size=sheet_size
+        )
 
         if unplaced:
             print(
@@ -661,13 +865,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Read a cut list from an Excel sheet and nest the parts into "
-            "sheets (default 4x8 ft), writing one SVG per material."
+            "sheets (default 4x8 ft), writing one file per material "
+            "as DXF, PDF, or SVG."
         )
     )
     parser.add_argument("input", help="Path to the source Excel file (.xlsx/.xls).")
     parser.add_argument(
         "output",
-        help="Destination directory for the per-material SVG files.",
+        help="Destination directory for the per-material output files.",
+    )
+    parser.add_argument(
+        "--format",
+        choices=SUPPORTED_FORMATS,
+        default=DEFAULT_FORMAT,
+        help=f"Output format (default: '{DEFAULT_FORMAT}').",
     )
     parser.add_argument(
         "--sheet",
@@ -755,8 +966,9 @@ def main() -> None:
         sheet_size=(args.sheet_width, args.sheet_height),
         kerf=args.kerf,
         rotation=not args.no_rotation,
+        output_format=args.format,
     )
-    print(f"Saved {len(outputs)} SVG file(s):")
+    print(f"Saved {len(outputs)} {args.format.upper()} file(s):")
     for material, path in outputs.items():
         print(f"  {material}: {path}")
 
