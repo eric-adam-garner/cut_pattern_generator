@@ -1,4 +1,4 @@
-from mobile_workbench import __version__
+from cut_pattern_generator import __version__
 
 
 def test_version():

@@ -1,4 +1,4 @@
-# mobile_workbench
+# cut_pattern_generator
 
 A simple Python project.
 
@@ -21,7 +21,7 @@ pip install -r requirements-dev.txt
 ## Usage
 
 ```bash
-python -m mobile_workbench
+python -m cut_pattern_generator
 ```
 
 ## Testing
